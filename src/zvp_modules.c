@@ -807,15 +807,20 @@ static int mod_color_cal_boot_activate(zvp_runtime_t *rt)
 static bool mod_color_cal_tick(zvp_runtime_t *rt, uint64_t now_ms,
                                bool *out_need_ui_refresh, bool *out_need_overlay_sync)
 {
-    (void)out_need_ui_refresh;
     (void)out_need_overlay_sync;
     if (zvp_runtime_is_power_quiescing()) {
         return false;
     }
+    bool prev_stopped = rt->color_cal.retry_stopped;
+    bool prev_unsaved = rt->color_cal.retry_save_failures != 0u;
     uint32_t prev_cal_reapply = rt->color_cal.reapply_count;
     bool prev_hw_br = rt->color_cal.has_hw_bright;
     uint8_t prev_br_lv = rt->color_cal.active_bright;
     zvp_color_cal_tick(&rt->color_cal, now_ms);
+    if (out_need_ui_refresh && (prev_stopped != rt->color_cal.retry_stopped ||
+                                prev_unsaved != (rt->color_cal.retry_save_failures != 0u))) {
+        *out_need_ui_refresh = true;
+    }
     if ((!prev_hw_br && rt->color_cal.has_hw_bright) ||
         (rt->color_cal.has_hw_bright && prev_br_lv != rt->color_cal.active_bright)) {
         zvp_logf("[cal] 延迟同步原生亮度 -> %s (lvl=%u en=%d)",

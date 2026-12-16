@@ -1049,6 +1049,12 @@ static void display_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt)
                         "Br:%s · %s\n%d/8 tuned",
                         "Sáng:%s · %s\n%d/8 mục"),
                  b_name, p_name, nz_cnt);
+        if (rt->color_cal.retry_stopped) {
+            const char *msg = rt->color_cal.retry_save_failures
+                ? ZVP_TR("配置未保存", "Not saved", "Chưa lưu")
+                : ZVP_TR("校色已暂停", "Display paused", "Tạm dừng");
+            snprintf(cal_desc, sizeof(cal_desc), "%s", msg);
+        }
         zvp_ui_set_label_if_changed(s_disp.lbl_cal_desc, cal_desc);
         zvp_ui_set_m1_card_active(s_disp.card_cal, rt->color_cal.enabled);
         zvp_ui_set_mini_btn_tone(s_disp.btn_cal_badge,
@@ -1087,9 +1093,11 @@ static void display_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt)
 #if ZVP_FEAT_COLOR_CAL
         bool mon_on = (rt->color_cal.monitor_lut > ZVP_CAL_MON_OFF &&
                        rt->color_cal.monitor_lut < ZVP_CAL_MON_COUNT);
-        zvp_ui_set_m1_card_active(s_disp.card_monitor, mon_on);
+        bool mon_paused = mon_on && rt->color_cal.retry_stopped;
+        zvp_ui_set_m1_card_active(s_disp.card_monitor, mon_on && !mon_paused);
         zvp_ui_set_m1_badge(s_disp.badge_monitor, s_disp.lbl_monitor_badge,
-                            zvp_cal_monitor_label(rt->color_cal.monitor_lut, false),
+                            mon_paused ? ZVP_TR("暂停", "Hold", "Dừng") :
+                                         zvp_cal_monitor_label(rt->color_cal.monitor_lut, false),
                             mon_on ? ZVP_UI_TONE_AMBER : ZVP_UI_TONE_NEUTRAL);
 #endif
 

@@ -169,6 +169,10 @@ typedef struct zvp_color_cal_ctx {
     uint8_t  hw_bright_sync_tries;
     uint64_t cfg_dirty_ms;
     uint64_t last_retry_ms;
+    uint8_t  cal_retry_failures; /* consecutive failed timer attempts, never serialized */
+    uint8_t  retry_save_failures; /* bounded saves of auto-off only */
+    bool     retry_started;      /* zero is a valid clock reading */
+    bool     retry_stopped;      /* shared monitor requests paused until an explicit edit */
     uint64_t hw_bright_sync_next_ms;
 
     uint8_t           bright_mode;   /* zvp_cal_bright_mode_t: 手动(0) 或 晴朗(1) */

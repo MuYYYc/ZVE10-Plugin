@@ -14,6 +14,8 @@ _Static_assert(sizeof(zvp_cal_cfg_disk_t) == 88, "zvp_cal_cfg_disk_t must be 88 
 
 #define ZVP_CAL_CFG_SAVE_DEBOUNCE_MS   600u
 #define ZVP_CAL_BOOT_RETRY_MS          500u
+#define ZVP_CAL_MAX_RETRY_FAILURES      20u /* leave room for all three boot stages */
+#define ZVP_CAL_MAX_OFF_SAVES          4u  /* first save plus three delayed retries */
 #define ZVP_CAL_SETTLE_DELAY_MS         80u
 #define ZVP_CAL_BOOT_REAPPLY_DELAY1_MS 1200u
 #define ZVP_CAL_BOOT_REAPPLY_DELAY2_MS 1800u
@@ -25,6 +27,13 @@ static void cancel_boot_reapply(zvp_color_cal_ctx_t *ctx)
         ctx->boot_reapply_stage = 0u;
         ctx->boot_reapply_due_ms = 0u;
     }
+}
+
+static void reset_cal_retry(zvp_color_cal_ctx_t *ctx)
+{
+    ctx->cal_retry_failures = 0u;
+    ctx->retry_save_failures = 0u;
+    ctx->retry_stopped = false;
 }
 
 typedef struct zvp_cal_bright_label_info {
@@ -51,7 +60,7 @@ static const zvp_cal_bright_label_info_t s_monitor_labels[ZVP_CAL_MON_COUNT] = {
 
 static bool cal_is_active_vph(const zvp_color_cal_ctx_t *ctx)
 {
-    if (!ctx || ctx->compare_original) {
+    if (!ctx || ctx->compare_original || ctx->retry_stopped) {
         return false;
     }
     return ctx->enabled || (ctx->monitor_lut > ZVP_CAL_MON_OFF && ctx->monitor_lut < ZVP_CAL_MON_COUNT);
@@ -1011,6 +1020,7 @@ int zvp_color_cal_boot_activate(zvp_color_cal_ctx_t *ctx)
     if (!ctx) {
         return -EINVAL;
     }
+    reset_cal_retry(ctx);
     (void)zvp_color_cal_capture_factory(ctx);
 
     if (!ctx->ops.read_file) {
@@ -1058,6 +1068,25 @@ int zvp_color_cal_boot_activate(zvp_color_cal_ctx_t *ctx)
     return 0;
 }
 
+/* A missing display must not hold the fast polling loop forever. Do not
+ * issue an additional display request on failure. Keep all profiles and
+ * preserve the independent monitor preference for the next session. */
+static void stop_cal_retry(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
+{
+    bool was_enabled = ctx->enabled;
+    ctx->retry_stopped = true;
+    ctx->enabled = false;
+    ctx->compare_original = false;
+    ctx->settle_pending = false;
+    ctx->settle_due_ms = 0u;
+    ctx->src_sync_pending = false;
+    cancel_boot_reapply(ctx);
+    if (was_enabled) {
+        ctx->cfg_dirty_ms = now_ms;
+        (void)zvp_color_cal_flush_cfg(ctx);
+    }
+}
+
 int zvp_color_cal_apply(zvp_color_cal_ctx_t *ctx, bool persist_cfg, uint64_t now_ms)
 {
     if (!ctx) {
@@ -1078,6 +1107,7 @@ int zvp_color_cal_set_enabled(zvp_color_cal_ctx_t *ctx, bool enable, bool persis
         return -EINVAL;
     }
     cancel_boot_reapply(ctx);
+    reset_cal_retry(ctx);
     ctx->enabled = enable;
     if (!enable && ctx->monitor_lut == ZVP_CAL_MON_OFF) {
         ctx->compare_original = false;
@@ -1097,6 +1127,7 @@ int zvp_color_cal_set_monitor_lut(zvp_color_cal_ctx_t *ctx, uint8_t mode, bool p
         return -EINVAL;
     }
     cancel_boot_reapply(ctx);
+    reset_cal_retry(ctx);
     ctx->monitor_lut = mode;
     ctx->compare_original = false;
     int rc = apply_internal(ctx, now_ms);
@@ -1124,6 +1155,9 @@ int zvp_color_cal_toggle_compare(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
     if (!ctx) {
         return -EINVAL;
     }
+    if (ctx->retry_stopped) {
+        return 0;
+    }
     cancel_boot_reapply(ctx);
     if (!ctx->enabled && ctx->monitor_lut == ZVP_CAL_MON_OFF) {
         /* 关闭状态下按“对比原色”直接开启校色方便即时对比 */
@@ -1148,6 +1182,9 @@ int zvp_color_cal_select_preset(zvp_color_cal_ctx_t *ctx, uint8_t preset_idx, bo
         ctx->params = s_cal_presets[preset_idx].params;
     }
     save_ctx_to_active_profile(ctx);
+    if (ctx->retry_stopped) {
+        reset_cal_retry(ctx);
+    }
     ctx->enabled = true;
     ctx->compare_original = false;
     int rc = apply_internal(ctx, now_ms);
@@ -1252,6 +1289,9 @@ int zvp_color_cal_step_param_ex(zvp_color_cal_ctx_t *ctx, zvp_cal_param_t param,
     ctx->params.vals[param] = zvp_cal_clamp_param((int)ctx->params.vals[param] + delta);
     ctx->preset_idx = ZVP_CAL_PRESET_CUSTOM;
     save_ctx_to_active_profile(ctx);
+    if (ctx->retry_stopped) {
+        reset_cal_retry(ctx);
+    }
     ctx->enabled = true;
     ctx->compare_original = false;
     ctx->cfg_dirty = true;
@@ -1369,6 +1409,9 @@ void zvp_color_cal_tick(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
 
     if (ctx->cfg_dirty && now_ms >= ctx->cfg_dirty_ms &&
         (now_ms - ctx->cfg_dirty_ms) >= ZVP_CAL_CFG_SAVE_DEBOUNCE_MS) {
+        if (ctx->retry_stopped) {
+            ctx->cfg_dirty_ms = now_ms;
+        }
         (void)zvp_color_cal_flush_cfg(ctx);
     }
 
@@ -1409,12 +1452,16 @@ void zvp_color_cal_tick(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
 
     bool need_hw_br = (!ctx->hw_bright_sync_pending && !ctx->has_hw_bright &&
                        ctx->ops.get_bright_level != NULL && ctx->bright_probe_tries < 20u);
+    if (ctx->factory_captured && ctx->has_applied && !ctx->retry_stopped) {
+        ctx->cal_retry_failures = 0u;
+    }
     bool need_vph = (cal_is_active_vph(ctx) && (!ctx->factory_captured || !ctx->has_applied));
     /* 仅在开机早期 VPH/亮度模型尚未就绪时做有界按需补刷，就绪并固化后平时 0 轮询 */
     if (need_hw_br || need_vph) {
-        if (ctx->last_retry_ms == 0u ||
+        if (!ctx->retry_started ||
             (now_ms >= ctx->last_retry_ms &&
              (now_ms - ctx->last_retry_ms) >= ZVP_CAL_BOOT_RETRY_MS)) {
+            ctx->retry_started = true;
             ctx->last_retry_ms = now_ms;
             if (need_hw_br) {
                 ctx->bright_probe_tries++;
@@ -1422,7 +1469,10 @@ void zvp_color_cal_tick(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
             }
             if (cal_is_active_vph(ctx) && (!ctx->factory_captured || !ctx->has_applied)) {
                 if (apply_internal(ctx, now_ms) == 0) {
+                    ctx->cal_retry_failures = 0u;
                     ctx->reapply_count++;
+                } else if (++ctx->cal_retry_failures >= ZVP_CAL_MAX_RETRY_FAILURES) {
+                    stop_cal_retry(ctx, now_ms);
                 }
             }
         }
@@ -1495,6 +1545,9 @@ int zvp_color_cal_flush_cfg(zvp_color_cal_ctx_t *ctx)
     }
     ctx->cfg_dirty = false;
     if (!ctx->ops.atomic_write_file) {
+        if (ctx->retry_stopped) {
+            ctx->retry_save_failures = ZVP_CAL_MAX_OFF_SAVES;
+        }
         return -ENOSYS;
     }
 
@@ -1520,7 +1573,16 @@ int zvp_color_cal_flush_cfg(zvp_color_cal_ctx_t *ctx)
         }
     }
     cfg.crc32 = zvp_cal_crc32(&cfg, offsetof(zvp_cal_cfg_disk_t, crc32));
-    return ctx->ops.atomic_write_file(ZVP_CAL_CFG_DIR, ZVP_CAL_CFG_PATH, &cfg, sizeof(cfg));
+    int rc = ctx->ops.atomic_write_file(ZVP_CAL_CFG_DIR, ZVP_CAL_CFG_PATH, &cfg, sizeof(cfg));
+    if (ctx->retry_stopped) {
+        if (rc == 0) {
+            ctx->retry_save_failures = 0u;
+        } else if (ctx->retry_save_failures < ZVP_CAL_MAX_OFF_SAVES) {
+            ++ctx->retry_save_failures;
+            ctx->cfg_dirty = ctx->retry_save_failures < ZVP_CAL_MAX_OFF_SAVES;
+        }
+    }
+    return rc;
 }
 
 int zvp_color_cal_shutdown_reset(zvp_color_cal_ctx_t *ctx, bool delete_cfg)
@@ -1545,6 +1607,8 @@ int zvp_color_cal_shutdown_reset(zvp_color_cal_ctx_t *ctx, bool delete_cfg)
     ctx->settle_due_ms = 0u;
     ctx->src_sync_pending = false;
     ctx->last_retry_ms = 0u;
+    ctx->retry_started = false;
+    reset_cal_retry(ctx);
     ctx->reapply_count = 0u;
     cancel_boot_reapply(ctx);
     reset_all_profiles(ctx);
